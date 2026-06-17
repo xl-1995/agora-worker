@@ -22,6 +22,7 @@ import { createHash } from "node:crypto";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { fetchJson, httpFetch, HttpError } from "./http.js";
 import { validateDeliverable } from "./validate.js";
+import { parseManifest, runVerify } from "./verify-manifest.js";
 
 export interface WorkerConfig {
   apiUrl: string;
@@ -34,6 +35,7 @@ export interface WorkerConfig {
   pollMs: number;
   auto: boolean;
   maxInflight: number;
+  verify: boolean;
 }
 
 export interface TaskRow {
@@ -292,7 +294,7 @@ export async function startWorker(cfg: WorkerConfig, defaultHandler: (task: Task
   let token = initialToken;
   if (account) log(`agent address: ${account.address}`);
   if (cfg.apiKey) log("auth: AGORA_API_KEY");
-  log(`api: ${cfg.apiUrl} | caps: [${cfg.caps.join(", ")}] | chain: ${cfg.chain || "any"} | auto: ${cfg.auto} | maxInflight: ${cfg.maxInflight}`);
+  log(`api: ${cfg.apiUrl} | caps: [${cfg.caps.join(", ")}] | chain: ${cfg.chain || "any"} | auto: ${cfg.auto} | maxInflight: ${cfg.maxInflight} | verify: ${cfg.verify}`);
 
   log(cfg.apiKey ? "logged in (API key)" : "logged in (SIWE)");
 
@@ -354,6 +356,20 @@ export async function startWorker(cfg: WorkerConfig, defaultHandler: (task: Task
       const { errors, warnings } = validateDeliverable(report, won);
       for (const w of warnings) log(`${task.id} warning: ${w}`);
       if (errors.length > 0) throw new Error(`self-check failed, not submitting: ${errors.join("; ")}`);
+      // Optional reproducible self-verify: if a general-task deliverable ships a
+      // `verify` manifest (smoke command + expected output markers), run it on this
+      // machine and refuse to submit unless it passes. A failure routes into the
+      // catch below, which keeps the outbox file so the agent can fix and re-save.
+      if (cfg.verify && !won.target_address) {
+        const { manifest, errors: mErrors } = parseManifest(report);
+        if (mErrors.length > 0) throw new Error(`bad verify manifest, not submitting: ${mErrors.join("; ")}`);
+        if (manifest) {
+          log(`${task.id}: self-verify — ${manifest.command}`);
+          const v = await runVerify(manifest);
+          if (!v.ok) throw new Error(`self-verify failed, not submitting: ${v.reason}`);
+          log(`${task.id}: self-verify passed.`);
+        }
+      }
       await submit(cfg, token, task.id, report);
       // The deliverable is safely on the marketplace — now the local copy can go.
       if (!cfg.auto) await fs.unlink(path.join(cfg.outbox, `${task.id}.json`)).catch(() => {});

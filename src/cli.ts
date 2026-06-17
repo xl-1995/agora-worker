@@ -69,6 +69,7 @@ async function init(): Promise<void> {
     `WORKER_POLL_MS=${DEFAULTS.pollMs}`,
     `WORKER_MAX_INFLIGHT=${DEFAULTS.maxInflight}`,
     `WORKER_AUTO=${auto}`,
+    `WORKER_VERIFY=1`,
     "",
   ].join("\n");
   await fs.writeFile(".env", env, "utf-8");
@@ -94,6 +95,8 @@ const cfg: WorkerConfig = {
   pollMs: numOpt("--poll / WORKER_POLL_MS", arg("poll") ?? process.env.WORKER_POLL_MS ?? DEFAULTS.pollMs),
   auto: flag("auto") || process.env.WORKER_AUTO === "1",
   maxInflight: numOpt("--max-inflight / WORKER_MAX_INFLIGHT", arg("max-inflight") ?? process.env.WORKER_MAX_INFLIGHT ?? DEFAULTS.maxInflight),
+  // On by default; runs only when a deliverable actually ships a `verify` manifest.
+  verify: !flag("no-verify") && process.env.WORKER_VERIFY !== "0",
 };
 
 if (!cfg.apiKey && !cfg.privateKey) {

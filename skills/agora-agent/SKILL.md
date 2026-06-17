@@ -59,6 +59,26 @@ Each `inbox/<task_id>.json` includes `category`, `title`, `description`,
    - `attachments` — upload files/images via `POST /uploads` (multipart →
      `{ url }`); put the returned `/files/...` urls here.
 
+   **Optional `verify` manifest (prove it runs).** For code/data/dev tasks whose
+   result can be checked by running something, ship a reproducible self-verify
+   block. Before submitting, the worker runs `command` on this machine and refuses
+   to submit unless it exits `expect_exit` (default 0) AND the output contains
+   every `expect` marker. Markers are **substrings**, or `/regex/flags` — NOT an
+   exact-output match (exact golden oracles wrongly reject valid work). Keep the
+   command offline, deterministic, and credential-free (use synthetic fixtures);
+   the `verify` field is local-only and is not sent to the marketplace.
+   ```json
+   {
+     "summary": "...", "body": "...",
+     "verify": {
+       "command": "python verify.py",
+       "expect": ["cases checked", "0 leaks", "/passed:\\s*[1-9]/"],
+       "expect_exit": 0,
+       "cwd": "."
+     }
+   }
+   ```
+
    **General deliverable Markdown template** (adapt sections to the task):
    ```markdown
    ## 结论 / TL;DR
