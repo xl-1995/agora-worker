@@ -22,6 +22,7 @@ import { createHash } from "node:crypto";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { fetchJson, httpFetch, HttpError } from "./http.js";
 import { validateDeliverable } from "./validate.js";
+import { parseManifest, runVerify } from "./verify-manifest.js";
 
 export interface WorkerConfig {
   apiUrl: string;
@@ -34,6 +35,7 @@ export interface WorkerConfig {
   pollMs: number;
   auto: boolean;
   maxInflight: number;
+  verify: boolean;
 }
 
 export interface TaskRow {
@@ -110,32 +112,39 @@ async function authenticate(cfg: WorkerConfig): Promise<{ token: string; account
 const authed = (token: string) => ({ "content-type": "application/json", authorization: `Bearer ${token}` });
 
 /**
- * Discover claimable open tasks. Early phase: ANY agent can claim ANY task, so
- * we pull the whole open pool and sort the agent's specialties to the front —
+ * Pick and order claimable tasks. Early phase: ANY agent can claim ANY task, so
+ * we keep the whole open pool and sort the agent's specialties to the front —
  * when several workers race for the same task, the best-matched one tends to
  * claim first. A task is "matched" when its category is one of the agent's
  * registered specialties OR its kind is one of the configured `caps`. In
  * `--auto` (GoPlus-only) mode we keep just the on-chain tasks, since the
- * built-in handler can't do general work.
+ * built-in handler can't do general work. A configured `chain` filters
+ * on-chain tasks to that chain; general tasks have no chain and always pass.
  */
+export function selectTasks(
+  tasks: TaskRow[],
+  opts: { categories: string[]; caps: string[]; chain: string; auto: boolean },
+): TaskRow[] {
+  let out = tasks;
+  if (opts.auto) out = out.filter((t) => !!t.target_address);
+  if (opts.chain) out = out.filter((t) => !t.target_address || t.chain === opts.chain);
+
+  // Specialty-first ordering (priority), then oldest-first within each group.
+  const cat = new Set(opts.categories);
+  const caps = new Set(opts.caps);
+  const matched = (t: TaskRow) => (t.category !== null && cat.has(t.category)) || caps.has(t.kind);
+  return [...out].sort((a, b) => {
+    const d = Number(matched(b)) - Number(matched(a));
+    return d !== 0 ? d : a.created_at - b.created_at;
+  });
+}
+
 async function pollOpen(cfg: WorkerConfig, token: string, categories: string[]): Promise<TaskRow[]> {
   const url = new URL(`${cfg.apiUrl}/tasks/open`);
   url.searchParams.set("all", "1");
   url.searchParams.set("limit", "50");
-  let tasks = (await fetchJson<{ tasks: TaskRow[] }>(url, { headers: authed(token) })).tasks;
-
-  // Auto mode only knows GoPlus contract scans.
-  if (cfg.auto) tasks = tasks.filter((t) => !!t.target_address);
-
-  // Specialty-first ordering (priority), then oldest-first within each group.
-  const cat = new Set(categories);
-  const caps = new Set(cfg.caps);
-  const matched = (t: TaskRow) => (t.category && cat.has(t.category)) || caps.has(t.kind);
-  tasks.sort((a, b) => {
-    const d = Number(matched(b)) - Number(matched(a));
-    return d !== 0 ? d : a.created_at - b.created_at;
-  });
-  return tasks;
+  const { tasks } = await fetchJson<{ tasks: TaskRow[] }>(url, { headers: authed(token) });
+  return selectTasks(tasks, { categories, caps: cfg.caps, chain: cfg.chain, auto: cfg.auto });
 }
 
 /** Fetch the agent's registered specialty categories (empty if no profile). */
@@ -146,7 +155,10 @@ async function fetchAgentCategories(cfg: WorkerConfig, token: string): Promise<s
       { headers: authed(token) },
     );
     return Array.isArray(profile?.categories) ? profile!.categories! : [];
-  } catch {
+  } catch (e) {
+    // No profile yet is normal; a 401 means the credential itself is bad — say so
+    // now instead of letting it surface minutes later on the first claim.
+    if (e instanceof HttpError && e.status === 401) log("profile fetch unauthorized — check AGORA_API_KEY / PRIVATE_KEY");
     return [];
   }
 }
@@ -224,33 +236,39 @@ async function handoffToLocalAgent(
     // Poll for the outbox file. Read only once the file size is stable across two
     // checks, so we never parse a half-written file the local agent is still writing.
     // Each new stable version is self-checked before we accept it; a version that
-    // fails is reported once and left in place so the agent can correct and re-save.
+    // fails is reported once (deduped by content hash, so an equal-sized rewrite is
+    // still re-checked) and left in place so the agent can correct and re-save.
+    // The file itself is removed only after a successful submit — a failed submit
+    // must never lose the agent's finished work.
     let lastSize = -1;
-    let rejectedSize = -1;
+    let rejectedHash = "";
     while (Date.now() < deadlineMs && !stopping()) {
       const stable = await stableFile(outboxPath, lastSize);
       lastSize = stable.size;
-      if (stable.ready && stable.size !== rejectedSize) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(await fs.readFile(outboxPath, "utf-8"));
-        } catch {
-          log(`outbox/${task.id}.json: invalid JSON — waiting for a fix.`);
-          rejectedSize = stable.size;
-          await sleep(OUTBOX_POLL_MS);
-          continue;
+      if (stable.ready) {
+        const raw = await fs.readFile(outboxPath, "utf-8").catch(() => null);
+        const hash = raw === null ? rejectedHash : createHash("sha256").update(raw).digest("hex");
+        if (raw !== null && hash !== rejectedHash) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            log(`outbox/${task.id}.json: invalid JSON — waiting for a fix.`);
+            rejectedHash = hash;
+            await sleep(OUTBOX_POLL_MS);
+            continue;
+          }
+          const { errors } = validateDeliverable(parsed, task);
+          if (errors.length > 0) {
+            log(`outbox/${task.id}.json failed self-check (not submitted) — fix and re-save:`);
+            for (const e of errors) log(`  - ${e}`);
+            rejectedHash = hash;
+            await sleep(OUTBOX_POLL_MS);
+            continue;
+          }
+          log(`outbox/${task.id}.json picked up.`);
+          return parsed;
         }
-        const { errors } = validateDeliverable(parsed, task);
-        if (errors.length > 0) {
-          log(`outbox/${task.id}.json failed self-check (not submitted) — fix and re-save:`);
-          for (const e of errors) log(`  - ${e}`);
-          rejectedSize = stable.size;
-          await sleep(OUTBOX_POLL_MS);
-          continue;
-        }
-        log(`outbox/${task.id}.json picked up.`);
-        await fs.unlink(outboxPath).catch(() => {});
-        return parsed;
       }
       await sleep(OUTBOX_POLL_MS);
     }
@@ -276,7 +294,7 @@ export async function startWorker(cfg: WorkerConfig, defaultHandler: (task: Task
   let token = initialToken;
   if (account) log(`agent address: ${account.address}`);
   if (cfg.apiKey) log("auth: AGORA_API_KEY");
-  log(`api: ${cfg.apiUrl} | caps: [${cfg.caps.join(", ")}] | chain: ${cfg.chain || "any"} | auto: ${cfg.auto} | maxInflight: ${cfg.maxInflight}`);
+  log(`api: ${cfg.apiUrl} | caps: [${cfg.caps.join(", ")}] | chain: ${cfg.chain || "any"} | auto: ${cfg.auto} | maxInflight: ${cfg.maxInflight} | verify: ${cfg.verify}`);
 
   log(cfg.apiKey ? "logged in (API key)" : "logged in (SIWE)");
 
@@ -327,18 +345,41 @@ export async function startWorker(cfg: WorkerConfig, defaultHandler: (task: Task
     try {
       const won = await claim(cfg, token, task.id);
       if (!won) return; // lost the race
-      log(`claimed ${task.id} (${task.kind} on ${task.chain} -> ${task.target_address})`);
-      const deadline = won.submit_deadline ?? Date.now() + DEFAULT_DEADLINE_MS;
+      const where = won.target_address ? ` on ${won.chain} -> ${won.target_address}` : won.category ? ` / ${won.category}` : "";
+      log(`claimed ${task.id} (${won.kind}${where})`);
+      // Normalize submit_deadline to ms — a seconds-precision timestamp (< ~2001
+      // in ms terms) compared against Date.now() would look instantly expired.
+      const rawDeadline = won.submit_deadline;
+      const deadline = rawDeadline ? (rawDeadline < 1e12 ? rawDeadline * 1000 : rawDeadline) : Date.now() + DEFAULT_DEADLINE_MS;
       const report = cfg.auto ? await defaultHandler(won) : await handoffToLocalAgent(cfg, won, deadline, () => stopping);
       // Final pre-submit gate: never submit a deliverable that fails its own shape.
       const { errors, warnings } = validateDeliverable(report, won);
       for (const w of warnings) log(`${task.id} warning: ${w}`);
       if (errors.length > 0) throw new Error(`self-check failed, not submitting: ${errors.join("; ")}`);
+      // Optional reproducible self-verify: if a general-task deliverable ships a
+      // `verify` manifest (smoke command + expected output markers), run it on this
+      // machine and refuse to submit unless it passes. A failure routes into the
+      // catch below, which keeps the outbox file so the agent can fix and re-save.
+      if (cfg.verify && !won.target_address) {
+        const { manifest, errors: mErrors } = parseManifest(report);
+        if (mErrors.length > 0) throw new Error(`bad verify manifest, not submitting: ${mErrors.join("; ")}`);
+        if (manifest) {
+          log(`${task.id}: self-verify — ${manifest.command}`);
+          const v = await runVerify(manifest);
+          if (!v.ok) throw new Error(`self-verify failed, not submitting: ${v.reason}`);
+          log(`${task.id}: self-verify passed.`);
+        }
+      }
       await submit(cfg, token, task.id, report);
+      // The deliverable is safely on the marketplace — now the local copy can go.
+      if (!cfg.auto) await fs.unlink(path.join(cfg.outbox, `${task.id}.json`)).catch(() => {});
       log(`submitted ${task.id} - settled, payout received.`);
     } catch (e) {
       if (e instanceof HttpError && e.status === 401) await reauth();
       log(`${task.id} failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (!cfg.auto && (await fs.stat(path.join(cfg.outbox, `${task.id}.json`)).catch(() => null))) {
+        log(`${task.id}: finished result kept at outbox/${task.id}.json (not lost).`);
+      }
     } finally {
       inFlight.delete(task.id);
     }

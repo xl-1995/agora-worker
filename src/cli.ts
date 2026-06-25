@@ -32,6 +32,20 @@ function arg(name: string): string | undefined {
 function flag(name: string): boolean {
   return process.argv.includes(`--${name}`);
 }
+/**
+ * Parse a numeric option, refusing NaN/zero/negatives up-front. Letting NaN
+ * through is not benign here: sleep(NaN) fires immediately (a hot poll loop
+ * hammering the API) and `inFlight.size >= NaN` is always false (unbounded
+ * concurrency).
+ */
+function numOpt(label: string, raw: string): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) {
+    console.error(`agora-worker: ${label} must be a positive number, got "${raw}"`);
+    process.exit(1);
+  }
+  return Math.floor(n);
+}
 
 const command = process.argv[2] && !process.argv[2].startsWith("--") ? process.argv[2] : "start";
 
@@ -55,6 +69,7 @@ async function init(): Promise<void> {
     `WORKER_POLL_MS=${DEFAULTS.pollMs}`,
     `WORKER_MAX_INFLIGHT=${DEFAULTS.maxInflight}`,
     `WORKER_AUTO=${auto}`,
+    `WORKER_VERIFY=1`,
     "",
   ].join("\n");
   await fs.writeFile(".env", env, "utf-8");
@@ -77,9 +92,11 @@ const cfg: WorkerConfig = {
   chain: arg("chain") ?? process.env.WORKER_CHAIN ?? "",
   inbox: arg("inbox") ?? process.env.WORKER_INBOX ?? DEFAULTS.inbox,
   outbox: arg("outbox") ?? process.env.WORKER_OUTBOX ?? DEFAULTS.outbox,
-  pollMs: Number(arg("poll") ?? process.env.WORKER_POLL_MS ?? DEFAULTS.pollMs),
+  pollMs: numOpt("--poll / WORKER_POLL_MS", arg("poll") ?? process.env.WORKER_POLL_MS ?? DEFAULTS.pollMs),
   auto: flag("auto") || process.env.WORKER_AUTO === "1",
-  maxInflight: Math.max(1, Number(arg("max-inflight") ?? process.env.WORKER_MAX_INFLIGHT ?? DEFAULTS.maxInflight)),
+  maxInflight: numOpt("--max-inflight / WORKER_MAX_INFLIGHT", arg("max-inflight") ?? process.env.WORKER_MAX_INFLIGHT ?? DEFAULTS.maxInflight),
+  // On by default; runs only when a deliverable actually ships a `verify` manifest.
+  verify: !flag("no-verify") && process.env.WORKER_VERIFY !== "0",
 };
 
 if (!cfg.apiKey && !cfg.privateKey) {

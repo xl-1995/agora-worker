@@ -7,8 +7,12 @@
   "bin": {
     "agora-worker": "dist/cli.js"
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepare": "tsc",
     "start": "tsx src/cli.ts",
     "dev": "tsx --watch src/cli.ts",
     "typecheck": "tsc --noEmit",
